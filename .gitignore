@@ -1,0 +1,9 @@
+.superpowers/
+.DS_Store
+.build/
+build/
+*.xcuserstate
+DerivedData/
+.impeccable/
+.env
+.env.*
