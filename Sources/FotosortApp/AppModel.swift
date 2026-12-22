@@ -57,6 +57,9 @@ final class AppModel {
         didSet { UserDefaults.standard.set(splitByType, forKey: "splitByType") }
     }
     var isReplanning = false
+    /// Advanced by every re-plan and by anything that abandons one, so a
+    /// slow re-plan (hashing large videos) can't land on a later plan.
+    private var replanGuard = ScanGenerationGuard()
     private var planInput: PlanInput?
     var applyProgress = 0
     var applyTotal = 0
@@ -215,6 +218,7 @@ final class AppModel {
     @discardableResult
     func startScan(dependencies: ScanEngine.Dependencies) -> Int {
         guard let root = libraryRoot else { return 0 }
+        abandonReplan()
         phase = .scanning
         progress = ScanProgress()
         errorMessage = nil
@@ -276,6 +280,13 @@ final class AppModel {
         return generation
     }
 
+    /// Stops the scan from the UI's point of view immediately: the screen
+    /// returns to folder choice and nothing further it shows will change.
+    ///
+    /// The scan thread checks `cancellation` at every directory entry, so it
+    /// ends once the file it is reading is done, instead of walking the rest
+    /// of the drive in competition with the next scan. `generationGuard` is
+    /// advanced so anything it posts in the meantime is ignored.
     func cancelScan() {
         cancellation?.cancel()
         generationGuard.advance()
@@ -493,6 +504,8 @@ final class AppModel {
         ambiguousMoves = []
         journalURL = run.journalURL
 
+        // The finished screen's "Show in Finder" means this run's library.
+        libraryRoot = run.libraryRoot
         guard let candidates = try? ApplyEngine.candidateMoves(for: run) else {
             errorMessage = "Could not read this run's journal — it may be corrupted."
             return
@@ -612,6 +625,15 @@ final class AppModel {
     }
 
     private func handleApplyOutcome(_ outcome: ApplyOutcome) {
+        // Previous Runs is otherwise only filled at launch: drop the row a
+        // resume just finished, and list a run that stopped partway.
+        if let journalURL {
+            removeRun(journalURL)
+            if case .failure = outcome, FileManager.default.fileExists(atPath: journalURL.path) {
+                previousRuns.insert(PreviousRun(journalURL: journalURL, libraryRoot: libraryRoot,
+                                                detail: .unreconciled), at: 0)
+            }
+        }
         switch outcome {
         case .success(let completed, let archived, let skipped, let ambiguous):
             applyProgress = completed
@@ -656,6 +678,7 @@ final class AppModel {
             switch result {
             case .success(let restored) where restored > 0:
                 model.undoMessage = "Restored \(restored) file\(restored == 1 ? "" : "s") to their original locations."
+                model.removeRun(url)
             case .success:
                 // Same honesty fix as `undoRun(_:)`: don't describe a no-op
                 // (e.g. the library volume is unmounted) as if it restored
@@ -678,6 +701,7 @@ final class AppModel {
         guard let input = planInput, let root = libraryRoot else { return }
         let layout = layout, splitByType = splitByType
         isReplanning = true
+        let token = replanGuard.advance()
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 Result {
@@ -685,7 +709,7 @@ final class AppModel {
                         .plan(groups: input.groups, metadata: input.metadata)
                 }
             }.value
-            guard layout == self.layout, splitByType == self.splitByType else { return }
+            guard replanGuard.isCurrent(token) else { return }
             isReplanning = false
             switch result {
             case .success(let newMoves):
@@ -697,7 +721,13 @@ final class AppModel {
         }
     }
 
+    private func abandonReplan() {
+        replanGuard.advance()
+        isReplanning = false
+    }
+
     func startOver() {
+        abandonReplan()
         moves = []
         planInput = nil
         applyProgress = 0

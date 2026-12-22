@@ -8,11 +8,12 @@ public struct Scanner: Sendable {
     }
 
     private static let stillExtensions: Set<String> =
-        ["jpg", "jpeg", "png", "heic", "heif", "tiff", "tif", "gif", "webp", "bmp"]
+        ["jpg", "jpeg", "png", "heic", "heif", "tiff", "tif", "gif", "webp", "bmp", "avif", "jxl"]
     private static let rawExtensions: Set<String> =
-        ["raw", "dng", "cr2", "cr3", "nef", "arw", "rw2", "orf", "raf", "srw", "pef"]
+        ["raw", "dng", "crw", "cr2", "cr3", "nef", "nrw", "arw", "srf", "sr2", "rw2", "rwl", "orf", "raf", "srw", "pef",
+         "3fr", "fff", "iiq", "x3f", "gpr"]
     private static let videoExtensions: Set<String> =
-        ["mov", "mp4", "m4v", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts", "mkv"]
+        ["mov", "mp4", "m4v", "avi", "mpg", "mpeg", "3gp", "mts", "m2ts", "mkv", "webm", "wmv"]
     private static let sidecarExtensions: Set<String> = ["xmp", "aae"]
 
     // `_duplicates` is Planner's own output folder (I2): without this, a
@@ -59,8 +60,11 @@ public struct Scanner: Sendable {
     /// stat and for every symlink it deliberately did not follow (see `walk`'s
     /// doc comment) — a way for a caller to learn that entries were skipped and
     /// how many, without the walk aborting on a bad entry.
-    public func scan(onFile: (ScannedFile) -> Void, onSkip: ((URL) -> Void)? = nil) throws {
-        walk(onSkip: onSkip) { url, name, values in
+    ///
+    /// `shouldStop`, checked at every directory entry, ends the walk early.
+    public func scan(onFile: (ScannedFile) -> Void, onSkip: ((URL) -> Void)? = nil,
+                     shouldStop: () -> Bool = { false }) throws {
+        walk(onSkip: onSkip, shouldStop: shouldStop) { url, name, values in
             guard let kind = Scanner.mediaKind(forFilename: name) else { return }
             onFile(ScannedFile(
                 url: url,
@@ -73,18 +77,20 @@ public struct Scanner: Sendable {
 
     private func walk(
         onSkip: ((URL) -> Void)?,
+        shouldStop: () -> Bool = { false },
         body: (URL, String, URLResourceValues) -> Void
     ) {
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey, .nameKey,
         ]
-        walkDirectory(root, keys: keys, onSkip: onSkip, body: body)
+        walkDirectory(root, keys: keys, onSkip: onSkip, shouldStop: shouldStop, body: body)
     }
 
     private func walkDirectory(
         _ directory: URL,
         keys: Set<URLResourceKey>,
         onSkip: ((URL) -> Void)?,
+        shouldStop: () -> Bool,
         body: (URL, String, URLResourceValues) -> Void
     ) {
         guard let handle = opendir(directory.path) else {
@@ -93,7 +99,7 @@ public struct Scanner: Sendable {
         }
         defer { closedir(handle) }
 
-        while let entry = readdir(handle) {
+        while !shouldStop(), let entry = readdir(handle) {
             var rawName = entry.pointee.d_name
             let name = withUnsafeBytes(of: &rawName) { raw -> String in
                 String(cString: raw.baseAddress!.assumingMemoryBound(to: CChar.self))
@@ -118,7 +124,7 @@ public struct Scanner: Sendable {
 
             if values.isDirectory == true {
                 if !Scanner.isExcludedDirectory(resolvedName) {
-                    walkDirectory(childURL, keys: keys, onSkip: onSkip, body: body)
+                    walkDirectory(childURL, keys: keys, onSkip: onSkip, shouldStop: shouldStop, body: body)
                 }
                 continue
             }

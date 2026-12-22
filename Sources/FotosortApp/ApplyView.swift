@@ -143,7 +143,7 @@ struct ApplyView: View {
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 if !model.skippedMoves.isEmpty {
-                    Label("\(model.skippedMoves.count.formatted()) file\(model.skippedMoves.count == 1 ? "" : "s") skipped — the source vanished before it could be moved.",
+                    Label("\(model.skippedMoves.count.formatted()) file\(model.skippedMoves.count == 1 ? "" : "s") skipped. Each reason is listed below.",
                           systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     // `LazyVStack` (task 14, finding 6): a five-figure skip

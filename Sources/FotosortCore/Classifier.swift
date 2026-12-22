@@ -5,7 +5,9 @@ import Foundation
 public struct Classifier: Sendable {
     public let calendar: Calendar
 
-    public init(calendar: Calendar = .current) {
+    /// Gregorian, not `.current`: a Mac set to the Buddhist or Japanese
+    /// calendar would otherwise file 2026 under `2569/` or `8/`.
+    public init(calendar: Calendar = Calendar(identifier: .gregorian)) {
         self.calendar = calendar
     }
 

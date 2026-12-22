@@ -1,6 +1,6 @@
 import Foundation
 
-public enum ExecutorError: Error, Equatable, Sendable {
+public enum ExecutorError: LocalizedError, Equatable, Sendable {
     /// The apply run was stopped by the user (via the `isCancelled` closure
     /// passed to `Executor.apply`) at a clean move boundary -- never
     /// mid-move. Not a failure of the plan or the filesystem: everything
@@ -10,6 +10,24 @@ public enum ExecutorError: Error, Equatable, Sendable {
     /// a genuine I/O failure only to phrase a friendlier message; the
     /// recovery story (Resume picks up where it left off) is identical.
     case cancelled
+    /// The folder this run created for its files is gone: the drive was
+    /// unplugged. Every remaining source would read as missing too, so the
+    /// run stops with its moves outstanding instead of skipping them all.
+    case volumeUnavailable
+    /// `undo` put back what it could, but some files could not be moved.
+    case undoIncomplete(restored: Int, failed: Int, firstFailure: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .cancelled:
+            return "The run was cancelled."
+        case .volumeUnavailable:
+            return "The library's drive is no longer available. Reconnect it."
+        case .undoIncomplete(let restored, let failed, let firstFailure):
+            return "Restored \(restored) file\(restored == 1 ? "" : "s"), but \(failed) could not be moved back. "
+                + "Fix the cause and undo again. First problem: \(firstFailure)"
+        }
+    }
 }
 
 /// Performs the planned moves. This type never deletes a file: `moveItem` is
@@ -38,6 +56,7 @@ public struct Executor {
         // otherwise: exFAT has no directory index, so locality still matters
         // for everything not involved in such a dependency.
         let ordered = Self.topologicallyOrdered(moves)
+        try journal.recordIntents(ordered)
 
         for folder in Set(ordered.map { $0.to.deletingLastPathComponent() }) {
             try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -49,6 +68,9 @@ public struct Executor {
                 throw ExecutorError.cancelled
             }
             guard fileManager.fileExists(atPath: move.from.path) else {
+                guard fileManager.fileExists(atPath: move.to.deletingLastPathComponent().path) else {
+                    throw ExecutorError.volumeUnavailable
+                }
                 // A vanished source no longer aborts the whole run (task 11,
                 // finding 3): across hundreds of thousands of moves, one
                 // transient missing file -- e.g. an OS-generated AppleDouble
@@ -58,7 +80,6 @@ public struct Executor {
                 // with the `.intent` already recorded for it, so it stays
                 // visible and retryable rather than silently vanishing from the
                 // record; see `skippedMoves(journalURL:)`.
-                try journal.recordIntent(move)
                 try journal.recordSkipped(id: move.id, reason: "source missing at apply time")
                 continue
             }
@@ -74,13 +95,20 @@ public struct Executor {
                 // all). The existing destination-existence guard above still
                 // prevents any overwrite either way: this is a skip, never a
                 // silent clobber.
-                try journal.recordIntent(move)
                 try journal.recordSkipped(id: move.id, reason: "destination already occupied: \(move.to.path)")
                 continue
             }
 
-            try journal.recordIntent(move)
-            try fileManager.moveItem(at: move.from, to: move.to)
+            do {
+                try fileManager.moveItem(at: move.from, to: move.to)
+            } catch let error as CocoaError where error.code == .fileWriteNoPermission {
+                // One file macOS won't let go of, usually locked in Finder.
+                // Stopping here would stop every resume at the same file.
+                // Other errors (disk full, read-only volume) would hit every
+                // move, so those still end the run.
+                try journal.recordSkipped(id: move.id, reason: "locked, or no permission to move it")
+                continue
+            }
             try journal.recordDone(id: move.id)
 
             completed += 1
@@ -237,7 +265,31 @@ public struct Executor {
         var undone: [JournalEntry] = []
         var doneIDs: Set<UUID> = []
 
-        for attempt in attempts {
+        // One move's old slot is often another's new one (`x_2` -> `x_1`
+        // while `x_3` -> `x_2`), so "something is at this path" is only
+        // evidence about a move if that something is its own file. Probe
+        // every path once, then discount the ones a neighbour accounts for.
+        var atFrom = [Bool](repeating: false, count: attempts.count)
+        var atTo = atFrom
+        var byFrom: [String: Int] = [:]
+        var byTo: [String: Int] = [:]
+        for (i, attempt) in attempts.enumerated() {
+            guard let from = attempt.intent.from?.path, let to = attempt.intent.to?.path else { continue }
+            atFrom[i] = fileManager.fileExists(atPath: from)
+            atTo[i] = fileManager.fileExists(atPath: to)
+            byFrom[from.lowercased()] = i
+            if attempt.outcome == nil || attempt.outcome?.state == .done { byTo[to.lowercased()] = i }
+        }
+        let fromNeighbour = attempts.map { a in a.intent.from.flatMap { byTo[$0.path.lowercased()] } }
+        let toNeighbour = attempts.map { a in a.intent.to.flatMap { byFrom[$0.path.lowercased()] } }
+        /// Moves whose file has arrived at `to`: `from` is empty, or refilled
+        /// by a neighbour that has itself arrived.
+        let arrived = settled(near: atTo, far: atFrom, next: fromNeighbour)
+        /// Moves whose file is still at `from`: `to` is empty, or not yet
+        /// vacated by a neighbour that is itself still waiting.
+        let waiting = settled(near: atFrom, far: atTo, next: toNeighbour)
+
+        for (i, attempt) in attempts.enumerated() {
             switch attempt.outcome?.state {
             case .undone:
                 // Trusted outright: `recordUndone` is only ever written after
@@ -257,10 +309,11 @@ public struct Executor {
                 // need the filesystem probe, since `.done` can lag or predate
                 // reality the same way an unresolved intent can (see the
                 // block comment above `Reconciliation`).
-                guard let from = attempt.intent.from, let to = attempt.intent.to else { continue }
+                guard attempt.intent.from != nil, attempt.intent.to != nil else { continue }
                 if attempt.outcome?.state == .done { doneIDs.insert(attempt.intent.id) }
-                let atSource = fileManager.fileExists(atPath: from.path)
-                let atDestination = fileManager.fileExists(atPath: to.path)
+                let atDestination = atTo[i] && !(toNeighbour[i].map { $0 != i && waiting[$0] } ?? false)
+                let atSource = atFrom[i]
+                    && !(atDestination && fromNeighbour[i].map { $0 != i && arrived[$0] } ?? false)
                 switch (atSource, atDestination) {
                 case (false, true):
                     // Not at the source, present at the destination: the move
@@ -283,6 +336,30 @@ public struct Executor {
         return Reconciliation(effectivelyDone: effectivelyDone, ambiguous: ambiguous,
                                pending: pending, skipped: skipped, undone: undone,
                                doneIDs: doneIDs)
+    }
+
+    /// For each move: is something at `near`, and is `far` empty or holding
+    /// the file of a `next` move for which the same is true? Follows chains
+    /// iteratively with every answer kept, so a long one (a renumbered burst)
+    /// stays linear and can't overflow the stack.
+    private static func settled(near: [Bool], far: [Bool], next: [Int?]) -> [Bool] {
+        var answers = [Bool?](repeating: nil, count: near.count)
+        for start in near.indices where answers[start] == nil {
+            var path: [Int] = []
+            var i = start
+            var answer: Bool
+            while true {
+                if let known = answers[i] { answer = known; break }
+                answers[i] = false // a cycle (a true swap) settles nothing
+                path.append(i)
+                if !near[i] { answer = false; break }
+                if !far[i] { answer = true; break }
+                guard let following = next[i] else { answer = false; break }
+                i = following
+            }
+            for index in path { answers[index] = answer }
+        }
+        return answers.map { $0 ?? false }
     }
 
     /// Unmatched `.intent` entries whose filesystem state doesn't resolve whether
@@ -521,7 +598,9 @@ public struct Executor {
     /// Replays the journal backwards, reconciled against the filesystem (see
     /// `reconcile`), and records a `.undone` entry for each move it reverses so the
     /// journal keeps telling the truth about what's currently on disk. Returns the
-    /// number of files restored.
+    /// number of files restored. A file that can't be moved back (locked, say)
+    /// doesn't stop the rest: `ExecutorError.undoIncomplete` reports it at the
+    /// end, and undoing again retries just those.
     ///
     /// The journal handle used to write those `.undone` records is opened lazily,
     /// on the first reversal actually performed — `Journal.init` creates the file
@@ -544,21 +623,30 @@ public struct Executor {
         let toReverse = reconciliation.effectivelyDone.values.sorted { $0.index > $1.index }
 
         var restored = 0
+        var failures: [String] = []
         for attempt in toReverse {
             let entry = attempt.intent
             guard let from = entry.from, let to = entry.to else { continue }
             guard fileManager.fileExists(atPath: to.path) else { continue }
             guard !fileManager.fileExists(atPath: from.path) else { continue }
 
-            try fileManager.createDirectory(at: from.deletingLastPathComponent(),
-                                            withIntermediateDirectories: true)
-            try fileManager.moveItem(at: to, to: from)
+            do {
+                try fileManager.createDirectory(at: from.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+                try fileManager.moveItem(at: to, to: from)
+            } catch {
+                failures.append("\(to.path): \(error.localizedDescription)")
+                continue
+            }
 
             let activeJournal = try journal ?? Journal(url: journalURL)
             journal = activeJournal
             try activeJournal.recordUndone(id: entry.id)
 
             restored += 1
+        }
+        if let first = failures.first {
+            throw ExecutorError.undoIncomplete(restored: restored, failed: failures.count, firstFailure: first)
         }
         return restored
     }

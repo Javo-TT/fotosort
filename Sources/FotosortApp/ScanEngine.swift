@@ -118,22 +118,27 @@ enum ScanEngine {
 
         do {
             try scanner.scan(onFile: { file in
-                // Processing stops here on cancellation (the expensive part —
-                // metadata reads); the walk itself keeps going. See
-                // AppModel.cancelScan()'s doc comment for why.
                 guard !cancellation.isCancelled else { return }
 
-                let meta = cache.metadata(for: file)
-                    ?? dependencies.readMetadata(file.url, file.kind)
-                cache.store(meta, for: file)
-
                 files.append(file)
-                metadata[file.url] = meta
-
                 progress.processed += 1
                 progress.bytes += file.size
                 progress.currentPath = file.url.path
+                // Sidecars and `._` companions carry no metadata of their own:
+                // counting them would bury the real photos under "unknown",
+                // and caching them would only bloat the cache.
                 if file.kind != .sidecar && file.kind != .appleDouble {
+                    let meta: RawMetadata
+                    if let cached = cache.metadata(for: file), !cached.unreadable {
+                        meta = cached
+                    } else {
+                        meta = dependencies.readMetadata(file.url, file.kind)
+                        // "Can't be opened" may be a loose cable rather than
+                        // a damaged file, so it is never remembered.
+                        if !meta.unreadable { cache.store(meta, for: file) }
+                    }
+                    metadata[file.url] = meta
+
                     if meta.date == nil { progress.mtimeDerived += 1 }
                     if meta.unreadable { progress.unreadable += 1 }
                     let camera = CameraNormalizer.normalize(make: meta.make, model: meta.model)
@@ -159,12 +164,11 @@ enum ScanEngine {
                 }
             }, onSkip: { _ in
                 progress.skipped += 1
-            })
+            }, shouldStop: { cancellation.isCancelled })
         } catch {
-            // A cancelled scan must never write the cache: the walk keeps
-            // running after cancellation (it cannot be interrupted), and by
-            // the time it reaches here — possibly long after a newer scan on
-            // the same root has saved its own, more complete cache — this
+            // A cancelled scan must never write the cache: by the time it
+            // reaches here (a slow read can hold it up) a newer scan on the
+            // same root may have saved its own, more complete cache, and this
             // run's in-memory snapshot is stale. Saving it here would
             // silently overwrite the newer cache with this smaller one. The
             // periodic saves above, made before cancellation, already

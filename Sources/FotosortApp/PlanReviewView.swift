@@ -470,16 +470,16 @@ actor ThumbnailLoadLimiter {
         } onCancel: {
             Task { await self.cancelWaiter(id) }
         }
-        running += 1
+        // `release()` handed its slot over, so `running` already counts it.
     }
 
     /// Must be called exactly once for every `acquire()` that returned
     /// without throwing.
     func release() {
-        running -= 1
-        if !waiters.isEmpty {
-            let next = waiters.removeFirst()
-            next.continuation.resume()
+        if waiters.isEmpty {
+            running -= 1
+        } else {
+            waiters.removeFirst().continuation.resume()
         }
     }
 

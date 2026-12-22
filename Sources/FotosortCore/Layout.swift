@@ -90,7 +90,11 @@ public struct Layout: Sendable, Codable, Hashable {
         case .original: return original
         case .dateTimeCamera: parts = [day, time, camera]
         case .dateTime: parts = [day, time]
-        case .dateCameraOriginal: parts = [day, camera, originalStem]
+        case .dateCameraOriginal:
+            // Already named this way by an earlier run: don't prefix it again.
+            let prefix = [day, camera].compactMap { $0 }.joined(separator: " ") + " "
+            if originalStem.hasPrefix(prefix) { return original }
+            parts = [day, camera, originalStem]
         }
         let stem = parts.compactMap { $0 }.joined(separator: " ")
         let name = ext.isEmpty ? stem : "\(stem).\(ext)"

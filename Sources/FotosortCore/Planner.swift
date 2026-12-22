@@ -21,113 +21,180 @@ public struct Planner: Sendable {
         self.hasher = hasher
     }
 
+    /// Every slot found taken while looking for a free `name`, `name_1`,
+    /// `name_2`… in one folder. Slots are never given back during a plan, so
+    /// each search resumes where the last one stopped: N files wanting one
+    /// name cost O(N) lookups in total, not O(N²).
+    private struct Slots {
+        var next = 0
+        /// Files holding the taken slots, by size: only a same-size file can
+        /// be identical, so nothing else is ever read from the (slow) disk.
+        var holders: [Int64: [(file: URL, slot: Int)]] = [:]
+    }
+
+    /// Where one file ends up. `slotName` is its name there, or for a
+    /// duplicate the name of the identical file already in the library.
+    private struct Placement {
+        var target: URL
+        var slotName: String
+        var resolution: CollisionResolution
+    }
+
     public func plan(groups: [FileGroup], metadata: [URL: RawMetadata]) throws -> [PlannedMove] {
-        var moves: [PlannedMove] = []
-        /// lowercased destination path -> the source that claimed it
+        /// lowercased destination path -> the source that claimed it.
+        /// Lowercased because exFAT treats `2015/June/Sony/` and
+        /// `2015/june/sony/` as one folder (C1, Case B).
         var claimed: [String: URL] = [:]
-        /// Memoized per-file digest so a colliding file already read from disk this
-        /// call is never re-hashed. Hashing only happens on collision; this cache
-        /// just ensures each URL pays that cost at most once.
-        var digestCache: [URL: String] = [:]
-
-        func digest(of url: URL) throws -> String {
-            if let cached = digestCache[url] { return cached }
-            let value = try hasher(url)
-            digestCache[url] = value
-            return value
-        }
-
-        /// Only same-size files can be identical, so a size mismatch settles a
-        /// collision without reading either file from the (slow, spinning) disk.
+        var slots: [String: Slots] = [:]
+        var placed: [URL: Placement] = [:]
         var sizes: [URL: Int64] = [:]
         for group in groups { for file in group.all { sizes[file.url] = file.size } }
 
+        /// Each file is hashed at most once. Nil when it can't be read (a bad
+        /// sector, say): it then can't be shown to be a copy of anything, so
+        /// it is kept under its own name rather than failing the whole plan.
+        var digests: [URL: String?] = [:]
+        func digest(_ url: URL) -> String? {
+            if let known = digests[url] { return known }
+            let value = try? hasher(url)
+            digests[url] = .some(value)
+            return value
+        }
+
+        func place(_ file: URL, at target: URL, slotName: String? = nil, _ resolution: CollisionResolution = .none) {
+            claimed[target.path.lowercased()] = file
+            placed[file] = Placement(target: target, slotName: slotName ?? target.lastPathComponent, resolution: resolution)
+        }
+
+        /// The first free slot for `name` in `folder`, or `_duplicates/` when
+        /// a file holding one of the taken slots has the same content.
+        func resolve(_ source: URL, name: String, in folder: URL) -> Placement {
+            let key = folder.appending(path: name, directoryHint: .notDirectory).path.lowercased()
+            var taken = slots[key] ?? Slots()
+            var slotName = applySuffix(taken.next, to: name)
+            var target = folder.appending(path: slotName, directoryHint: .notDirectory)
+            while let holder = claimed[target.path.lowercased()] {
+                taken.holders[sizes[holder] ?? -1, default: []].append((holder, taken.next))
+                taken.next += 1
+                slotName = applySuffix(taken.next, to: name)
+                target = folder.appending(path: slotName, directoryHint: .notDirectory)
+            }
+            slots[key] = taken
+
+            if let sameSize = taken.holders[sizes[source] ?? 0], let mine = digest(source),
+               let twin = sameSize.first(where: { digest($0.file) == mine }) {
+                return Placement(target: duplicateURL(for: source, claimed: claimed),
+                                 slotName: applySuffix(twin.slot, to: name), resolution: .duplicate)
+            }
+            return Placement(target: target, slotName: slotName, resolution: taken.next == 0 ? .none : .suffixed)
+        }
+
         let planned = groups
-            .sorted(by: { $0.primary.url.path < $1.primary.url.path })
+            .sorted { $0.primary.url.path < $1.primary.url.path }
             .map { group -> (group: FileGroup, base: URL, folder: URL, name: String, destination: Destination) in
-                let meta = metadata[group.primary.url] ?? RawMetadata()
-                let destination = classifier.classify(meta, modificationDate: group.primary.modificationDate)
+                let destination = classifier.classify(Self.metadata(for: group, in: metadata),
+                                                      modificationDate: group.primary.modificationDate)
                 let base = libraryRoot.appending(path: layout.folder(for: destination), directoryHint: .isDirectory)
                 let name = layout.name(original: group.primary.url.lastPathComponent,
                                        destination: destination, calendar: classifier.calendar)
                 return (group, base, folder(for: group.primary, in: group, base: base, metadata: metadata), name, destination)
             }
 
-        // Pass 1: a group already sitting at its destination needs no move,
-        // and claims its slots before any incoming file can. Otherwise an
-        // incoming file whose source sorts first (`100_MSDCF/`, `!old/`)
-        // takes the name and the already-organised file gets renamed or sent
-        // to `_duplicates/`. Companions live in the primary's directory
-        // (FileGrouper groups per directory), so they stay too.
-        // Case-insensitive, like `claimed`: exFAT treats `2015/June/Sony/`
-        // and `2015/june/sony/` as one folder (C1, Case B).
-        var inPlace: Set<URL> = []
-        for item in planned
-        where item.group.primary.url.path.lowercased()
-                == item.folder.appending(path: item.name, directoryHint: .notDirectory).path.lowercased()
-            && item.group.companions.allSatisfy({ folder(for: $0, in: item.group, base: item.base, metadata: metadata) == item.folder }) {
-            inPlace.insert(item.group.primary.url)
-            for file in item.group.all { claimed[file.url.path.lowercased()] = file.url }
+        // Pass 1: files already where they belong stay, and claim their slots
+        // before any incoming file can. Otherwise an incoming file whose
+        // source sorts first (`100_MSDCF/`, `!old/`) takes the name and the
+        // already-organised file gets renamed or sent to `_duplicates/`.
+        // Exact names first, then files an earlier run suffixed (`name_3`),
+        // unless such a file turns out to be a copy.
+        for suffixed in [false, true] {
+            for (group, base, folder, name, _) in planned where placed[group.primary.url] == nil {
+                let url = group.primary.url
+                guard Self.sameFolder(url, folder), suffixed
+                        ? isSuffixed(url.lastPathComponent, from: name)
+                            && resolve(url, name: name, in: folder).resolution != .duplicate
+                        : url.lastPathComponent.lowercased() == name.lowercased()
+                else { continue }
+                place(url, at: url)
+                for file in group.companions
+                where Self.sameFolder(file.url, self.folder(for: file, in: group, base: base, metadata: metadata)) {
+                    place(file.url, at: file.url)
+                }
+            }
         }
 
-        // Pass 2: everything else.
-        for (group, base, folder, name, destination) in planned where !inPlace.contains(group.primary.url) {
-            let (target, resolution) = try resolve(
-                source: group.primary.url, proposedName: name, in: folder,
-                claimed: claimed, sizes: sizes, digest: digest(of:))
+        // Pass 2: everything else. Photos and videos first, then sidecars,
+        // then `._` files, because the latter two follow the file they
+        // describe.
+        var moves: [PlannedMove] = []
+        for (group, base, folder, name, destination) in planned {
+            let primary = group.primary.url
+            if placed[primary] == nil {
+                let p = resolve(primary, name: name, in: folder)
+                place(primary, at: p.target, slotName: p.slotName, p.resolution)
+            }
+            // Companions take the primary's final stem (new name and any
+            // suffix), so IMG_1_1.HEIC keeps IMG_1_1.MOV beside it.
+            let oldStem = primary.deletingPathExtension().lastPathComponent
+            let newStem = URL(fileURLWithPath: placed[primary]!.slotName).deletingPathExtension().lastPathComponent
 
-            // A suffix can land a file on its own current name (a re-run over
-            // a library already flattened with `_1` names): nothing to move.
-            if target.path.lowercased() == group.primary.url.path.lowercased() {
-                for file in group.all { claimed[file.url.path.lowercased()] = file.url }
-                continue
+            func isMedia(_ file: ScannedFile) -> Bool { file.kind != .sidecar && file.kind != .appleDouble }
+            // A photo or video is judged on its own content. Only a file
+            // with an identical copy in the library goes to `_duplicates/`:
+            // a video whose HEIC is a duplicate joins the HEIC that was kept.
+            for file in group.companions where isMedia(file) && placed[file.url] == nil {
+                let p = resolve(file.url,
+                                name: Layout.companionName(file.url.lastPathComponent, oldStem: oldStem, newStem: newStem),
+                                in: self.folder(for: file, in: group, base: base, metadata: metadata))
+                place(file.url, at: p.target, slotName: p.slotName, p.resolution)
+            }
+            for kind in [MediaKind.sidecar, .appleDouble] {
+                for file in group.companions where file.kind == kind && placed[file.url] == nil {
+                    let described = Self.described(by: file, in: group)
+                    let parent = placed[described.url]!
+                    if parent.resolution == .duplicate {
+                        place(file.url, at: duplicateURL(for: file.url, claimed: claimed), .duplicate)
+                        continue
+                    }
+                    // `P1.JPG.xmp` and `._P1.JPG` carry the whole name of the
+                    // file they describe; `P1.xmp` only its stem.
+                    let old = file.url.lastPathComponent, parentOld = described.url.lastPathComponent
+                    let newName = old.contains(parentOld)
+                        ? old.replacingOccurrences(of: parentOld, with: parent.slotName)
+                        : Layout.companionName(old, oldStem: oldStem, newStem: newStem)
+                    let p = resolve(file.url, name: newName, in: parent.target.deletingLastPathComponent())
+                    place(file.url, at: p.target, slotName: p.slotName, p.resolution)
+                }
             }
 
-            claimed[target.path.lowercased()] = group.primary.url
-            moves.append(PlannedMove(from: group.primary.url, to: target,
-                                     dateSource: destination.dateSource, resolution: resolution,
-                                     camera: destination.camera, date: destination.date,
-                                     unreadable: metadata[group.primary.url]?.unreadable ?? false))
-            let oldStem = group.primary.url.deletingPathExtension().lastPathComponent
-            let newStem = target.deletingPathExtension().lastPathComponent
-
-            for companion in group.companions {
-                let companionTarget: URL
-                let companionResolution: CollisionResolution
-                if resolution == .duplicate {
-                    // The primary's whole group is diverted into _duplicates/;
-                    // every companion follows it there directly rather than being
-                    // run through the generic claim check against the live
-                    // library folder — a companion has no independent chance to
-                    // "win" a slot its primary already lost.
-                    companionTarget = duplicateURL(for: companion.url)
-                    companionResolution = .duplicate
-                } else {
-                    // The companion takes the primary's final stem (new name and
-                    // any suffix), so IMG_1_1.HEIC keeps IMG_1_1.MOV and
-                    // IMG_1_1.HEIC.xmp beside it, and a renamed photo keeps its
-                    // Live Photo video and `._` file. That proposal is then run
-                    // through the same claim check the primary uses: it may itself
-                    // collide with an unrelated group's claimed destination, in
-                    // which case it is resolved (duplicate or further-suffixed)
-                    // independently of the primary's own resolution.
-                    let companionProposedName = Layout.companionName(
-                        companion.url.lastPathComponent, oldStem: oldStem, newStem: newStem)
-                    let (target, res) = try resolve(
-                        source: companion.url, proposedName: companionProposedName,
-                        in: self.folder(for: companion, in: group, base: base, metadata: metadata),
-                        claimed: claimed, sizes: sizes, digest: digest(of:))
-                    companionTarget = target
-                    companionResolution = res
-                }
-                claimed[companionTarget.path.lowercased()] = companion.url
-                moves.append(PlannedMove(from: companion.url, to: companionTarget,
-                                         dateSource: .paired, resolution: companionResolution,
+            for file in group.all {
+                let p = placed[file.url]!
+                guard p.target.path.lowercased() != file.url.path.lowercased() else { continue }
+                moves.append(PlannedMove(from: file.url, to: p.target,
+                                         dateSource: file.url == primary ? destination.dateSource : .paired,
+                                         resolution: p.resolution,
                                          camera: destination.camera, date: destination.date,
-                                         unreadable: metadata[companion.url]?.unreadable ?? false))
+                                         unreadable: metadata[file.url]?.unreadable ?? false))
             }
         }
         return moves
+    }
+
+    /// The primary's metadata, with a missing date (and camera) taken from
+    /// the photo or video beside it: a RAW from a camera macOS doesn't
+    /// support yet has a JPG that knows both.
+    private static func metadata(for group: FileGroup, in metadata: [URL: RawMetadata]) -> RawMetadata {
+        var meta = metadata[group.primary.url] ?? RawMetadata()
+        guard meta.date == nil,
+              let partner = group.companions.lazy.compactMap({ metadata[$0.url] }).first(where: { $0.date != nil })
+        else { return meta }
+        meta.date = partner.date
+        meta.dateSource = partner.dateSource
+        if meta.make == nil { (meta.make, meta.model) = (partner.make, partner.model) }
+        return meta
+    }
+
+    private static func sameFolder(_ file: URL, _ folder: URL) -> Bool {
+        file.deletingLastPathComponent().path.lowercased() == folder.path.lowercased()
     }
 
     /// `base/edited` for a file exported from a photo editor (see
@@ -155,12 +222,16 @@ public struct Planner: Sendable {
         case .video:
             return member.url == group.primary.url ? member : owner(of: group.primary, in: group)
         case .sidecar, .appleDouble:
-            let name = member.kind == .appleDouble
-                ? String(member.url.lastPathComponent.dropFirst(2))
-                : member.url.deletingPathExtension().lastPathComponent
-            let described = group.all.first { $0.url != member.url && $0.url.lastPathComponent == name } ?? group.primary
-            return described.url == member.url ? member : owner(of: described, in: group)
+            return owner(of: described(by: member, in: group), in: group)
         }
+    }
+
+    /// The exact member a sidecar or `._` file describes, else the primary.
+    private static func described(by member: ScannedFile, in group: FileGroup) -> ScannedFile {
+        let name = member.kind == .appleDouble
+            ? String(member.url.lastPathComponent.dropFirst(2))
+            : member.url.deletingPathExtension().lastPathComponent
+        return group.all.first { $0.url != member.url && $0.url.lastPathComponent == name } ?? group.primary
     }
 
     /// `raw`, `video`, or a still's normalised extension (`jpg`, `heic`, `png`…).
@@ -175,54 +246,40 @@ public struct Planner: Sendable {
         }
     }
 
-    /// The shared claim check: does `proposedName` in `folder` collide with
-    /// something already claimed? If not, it's free. If so, and the sizes
-    /// match, hash both files
-    /// (via the memoizing `digest` closure) — equal content becomes a
-    /// `.duplicate` relocated under `_duplicates/`; different content is
-    /// `.suffixed` to the next free numeric suffix. Used identically for a
-    /// group's primary and for each of its companions.
-    private func resolve(source: URL, proposedName: String, in folder: URL,
-                         claimed: [String: URL], sizes: [URL: Int64],
-                         digest: (URL) throws -> String) throws -> (target: URL, resolution: CollisionResolution) {
-        let proposedTarget = folder.appending(path: proposedName, directoryHint: .notDirectory)
-        guard let incumbent = claimed[proposedTarget.path.lowercased()] else {
-            return (proposedTarget, .none)
-        }
-        if sizes[incumbent] == sizes[source], try digest(incumbent) == digest(source) {
-            return (duplicateURL(for: source), .duplicate)
-        }
-        return (freeSuffixedURL(in: folder, name: proposedName, claimed: claimed), .suffixed)
-    }
-
-    /// `_duplicates/<path relative to the library root>`, preserving the original layout.
-    private func duplicateURL(for source: URL) -> URL {
+    /// `_duplicates/<path relative to the library root>`, preserving the
+    /// original layout. `_duplicates/` is never scanned, so what earlier runs
+    /// left there is looked up on disk; an occupied slot gets a suffix.
+    private func duplicateURL(for source: URL, claimed: [String: URL]) -> URL {
         let rootPath = libraryRoot.path.hasSuffix("/") ? libraryRoot.path : libraryRoot.path + "/"
         let relative = source.path.hasPrefix(rootPath)
             ? String(source.path.dropFirst(rootPath.count))
             : source.lastPathComponent
-        return libraryRoot
+        let wanted = libraryRoot
             .appending(path: "_duplicates", directoryHint: .isDirectory)
             .appending(path: relative, directoryHint: .notDirectory)
-    }
-
-    private func freeSuffixedURL(in folder: URL, name: String,
-                                 claimed: [String: URL]) -> URL {
-        // ponytail: linear probe from _1, so N same-name files cost O(N²)
-        // lookups; fine for bursts, cache the next free n per name if a
-        // folder ever holds thousands of one name.
-        var n = 1
-        while true {
-            let candidate = folder.appending(path: applySuffix(n, to: name), directoryHint: .notDirectory)
-            if claimed[candidate.path.lowercased()] == nil { return candidate }
+        var target = wanted
+        var n = 0
+        while claimed[target.path.lowercased()] != nil || FileManager.default.fileExists(atPath: target.path) {
             n += 1
+            target = wanted.deletingLastPathComponent()
+                .appending(path: applySuffix(n, to: wanted.lastPathComponent), directoryHint: .notDirectory)
         }
+        return target
     }
 
+    /// `name` itself for slot 0, else `stem_n.ext`.
     private func applySuffix(_ n: Int, to name: String) -> String {
+        guard n > 0 else { return name }
         let url = URL(fileURLWithPath: name)
         let ext = url.pathExtension
         let stem = url.deletingPathExtension().lastPathComponent
         return ext.isEmpty ? "\(stem)_\(n)" : "\(stem)_\(n).\(ext)"
+    }
+
+    /// Whether `actual` is `name` with a collision suffix from an earlier run.
+    private func isSuffixed(_ actual: String, from name: String) -> Bool {
+        let stem = URL(fileURLWithPath: actual).deletingPathExtension().lastPathComponent
+        guard let n = stem.split(separator: "_").last.flatMap({ Int($0) }), n > 0 else { return false }
+        return applySuffix(n, to: name).lowercased() == actual.lowercased()
     }
 }

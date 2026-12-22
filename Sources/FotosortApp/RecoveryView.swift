@@ -127,6 +127,7 @@ private struct RunRow: View {
     /// "Resume" with no progress bar of its own, and an accidental click on
     /// a real run costs hours of spinning-disk I/O reversing good moves.
     @State private var showUndoConfirm = false
+    @State private var showInterruptedDismissConfirm = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -245,8 +246,8 @@ private struct RunRow: View {
         }
 
         if !summary.skipped.isEmpty {
-            Text("Skipped: source file missing at apply time — most likely a transient sidecar. " +
-                 summary.skipped.prefix(3).map { $0.from.lastPathComponent }.joined(separator: ", ") +
+            Text("Skipped: " +
+                 summary.skipped.prefix(3).map { "\($0.from.lastPathComponent) (\($0.reason))" }.joined(separator: ", ") +
                  (summary.skipped.count > 3 ? ", and \(summary.skipped.count - 3) more." : "."))
                 .font(.caption).foregroundStyle(.orange)
         }
@@ -330,6 +331,18 @@ private struct RunRow: View {
                                  (summary.ambiguous.count > 3 ? ", and \(summary.ambiguous.count - 3) more." : "."))
                         }
                 }
+            } else if summary.classification == .interrupted {
+                // Resume is the way forward, but someone who has rescanned
+                // since needs an exit too, or this returns at every launch.
+                Button("Set Aside…") { showInterruptedDismissConfirm = true }
+                    .disabled(model.isUndoing)
+                    .confirmationDialog("Leave this run unfinished?", isPresented: $showInterruptedDismissConfirm,
+                                        titleVisibility: .visible) {
+                        Button("Set Aside") { model.dismissRun(run) }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("\(summary.outstandingCount.formatted()) file\(summary.outstandingCount == 1 ? "" : "s") will stay where \(summary.outstandingCount == 1 ? "it is" : "they are"). You can still resume or undo this run from Dismissed Runs.")
+                    }
             } else if run.canDismiss {
                 // The only way to make a terminal run stop resurfacing at
                 // every launch (task 14, findings 1 and 3): the app never

@@ -587,17 +587,18 @@ struct ApplyEngineApplyTests {
         // cancellation (I6) rather than a destination collision.
         let tmp = try TempDir()
         try tmp.write("good.jpg", contents: "good")
+        try tmp.write("unreached.jpg", contents: "unreached")
         let journalURL = tmp.url.appending(path: "j.jsonl")
 
         let vanished = move(tmp.url, "missing.jpg", "w/missing.jpg")
         let good = move(tmp.url, "good.jpg", "x/good.jpg")
-        let never = move(tmp.url, "never-existed.jpg", "y/never-existed.jpg")
+        let unreached = move(tmp.url, "unreached.jpg", "y/unreached.jpg")
 
         // `isCancelled`/`onProgress` are both `@Sendable`, so a plain `var`
         // can't be captured by both -- `ApplyCancellation` is the same
         // locked box `AppModel` itself uses for this (I6).
         let stop = ApplyCancellation()
-        let outcome = ApplyEngine.apply([vanished, good, never], journalURL: journalURL,
+        let outcome = ApplyEngine.apply([vanished, good, unreached], journalURL: journalURL,
                                          isCancelled: { stop.isCancelled }) { done, _ in
             if done == 1 { stop.cancel() }
         }

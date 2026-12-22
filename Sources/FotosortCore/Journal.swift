@@ -63,8 +63,14 @@ public final class Journal: @unchecked Sendable {
         if !FileManager.default.fileExists(atPath: url.path) {
             FileManager.default.createFile(atPath: url.path, contents: nil)
         }
-        handle = try FileHandle(forWritingTo: url)
-        try handle.seekToEnd()
+        handle = try FileHandle(forUpdating: url)
+        // A crash mid-write can leave a torn last line. End it, or the next
+        // entry is glued to it and both are lost.
+        let end = try handle.seekToEnd()
+        if end > 0 {
+            try handle.seek(toOffset: end - 1)
+            if try handle.read(upToCount: 1) != Data([0x0A]) { try handle.write(contentsOf: Data([0x0A])) }
+        }
     }
 
     deinit { try? handle.close() }
@@ -86,6 +92,31 @@ public final class Journal: @unchecked Sendable {
         try append(JournalEntry(id: move.id, state: .intent, from: move.from, to: move.to))
     }
 
+    /// Records a whole plan before any of it runs, with one `F_FULLFSYNC`
+    /// barrier at the end instead of one per move (a few milliseconds
+    /// each, so over half an hour across 500,000 moves). It is also what makes a stopped run resumable: after a relaunch, the journal is the
+    /// only record of the moves the run had not reached.
+    public func recordIntents(_ moves: [PlannedMove]) throws {
+        lock.lock(); defer { lock.unlock() }
+        let encoder = JSONEncoder()
+        var data = Data()
+        for move in moves {
+            data.append(try encoder.encode(JournalEntry(id: move.id, state: .intent, from: move.from, to: move.to)))
+            data.append(0x0A)
+            if data.count > 1 << 20 {
+                try handle.write(contentsOf: data)
+                data.removeAll(keepingCapacity: true)
+            }
+        }
+        try handle.write(contentsOf: data)
+        try flush()
+    }
+
+    /// The one record that skips the `F_FULLFSYNC` barrier. Safe because a
+    /// lost `.done` is exactly the case `Executor.reconcile` already resolves
+    /// from the filesystem (file at `to`, not at `from` -> the move stands).
+    /// Intents keep the full barrier: they must be on disk before the moves
+    /// they describe.
     public func recordDone(id: UUID) throws {
         try append(JournalEntry(id: id, state: .done, from: nil, to: nil), fullBarrier: false)
     }
@@ -199,17 +230,19 @@ public final class Journal: @unchecked Sendable {
         // The file exists but couldn't be read at all (permissions, a real
         // I/O failure) -- propagate rather than silently reading as empty.
         let data = try Data(contentsOf: url)
-        guard let text = String(data: data, encoding: .utf8) else {
+        // Judged line by line, so one torn inside a multi-byte character
+        // costs that line and not the whole journal.
+        let lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
+        if !lines.isEmpty, lines.allSatisfy({ String(data: $0, encoding: .utf8) == nil }) {
             throw JournalError.invalidEncoding(url)
         }
 
         let decoder = JSONDecoder()
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
         var entries: [JournalEntry] = []
         entries.reserveCapacity(lines.count)
         var undecodableCount = 0
         for (index, line) in lines.enumerated() {
-            if let entry = try? decoder.decode(JournalEntry.self, from: Data(line.utf8)) {
+            if let entry = try? decoder.decode(JournalEntry.self, from: line) {
                 entries.append(entry)
             } else if index == lines.count - 1 {
                 // Tolerated: a truncated final line is an expected crash

@@ -172,6 +172,12 @@ public final class FilteredTreeCache: @unchecked Sendable {
 }
 
 public enum PlanTree {
+    /// Months in calendar order, then everything else by name.
+    private static func inReadingOrder(_ a: PlanNode, _ b: PlanNode) -> Bool {
+        let month = { (node: PlanNode) in MonthNames.english.firstIndex(of: node.name) ?? MonthNames.english.count }
+        return (month(a), a.name) < (month(b), b.name)
+    }
+
     public static func build(from moves: [PlannedMove], libraryRoot: URL) -> [PlanNode] {
         let rootPath = libraryRoot.path.hasSuffix("/") ? libraryRoot.path : libraryRoot.path + "/"
 
@@ -207,7 +213,7 @@ public enum PlanTree {
                 childrenByParent[parentParts, default: []].append(node)
             }
             for (parentParts, kids) in childrenByParent {
-                let sortedKids = kids.sorted { $0.name < $1.name }
+                let sortedKids = kids.sorted(by: inReadingOrder)
                 if let existing = nodesByPath[parentParts] {
                     nodesByPath[parentParts] = PlanNode(id: existing.id, name: existing.name,
                                                          children: sortedKids, moves: existing.moves)

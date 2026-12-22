@@ -278,6 +278,16 @@ enum ApplyEngine {
                        dependencies: Dependencies = Dependencies(),
                        isCancelled: @escaping @Sendable () -> Bool = { false },
                        onProgress: @escaping @Sendable (Int, Int) -> Void) -> ApplyOutcome {
+        // A resume's journal can hold folder moves into `_archive/` too. They
+        // are worked out afresh once the files have moved: replayed in with
+        // the files, a folder could leave before the last file in it does.
+        let root = libraryRoot ?? (try? Journal.libraryRoot(entries: Journal.read(url: journalURL)))
+        let archivePath = root.map { $0.standardizedFileURL.path + "/" + Archiver.folderName + "/" }
+        func isArchiveMove(_ move: PlannedMove) -> Bool {
+            archivePath.map { move.to.standardizedFileURL.path.hasPrefix($0) } ?? false
+        }
+        let earlierArchiveMoves = moves.filter(isArchiveMove)
+        let moves = earlierArchiveMoves.isEmpty ? moves : moves.filter { !isArchiveMove($0) }
         do {
             let remaining = try Executor.remaining(moves, journalURL: journalURL)
             let alreadyCompletedIDs = Set(try Journal.status(url: journalURL).completedMoves.map(\.id))
@@ -297,10 +307,22 @@ enum ApplyEngine {
 
             // Folders the run emptied go to `_archive/` through the same
             // journal, so undo restores them too. A resume has no
-            // `libraryRoot` argument; the journal recorded it.
+            // `libraryRoot` argument; the journal recorded it. A folder moved
+            // before keeps its id, so the journal's latest word on that id is
+            // this attempt and not the earlier one.
             var archived = 0
-            if let root = try libraryRoot ?? Journal.libraryRoot(entries: Journal.read(url: journalURL)) {
-                try executor.apply(Archiver.moves(after: moves, libraryRoot: root)) { archived = $0 }
+            if let root {
+                let earlierIDs = Dictionary(earlierArchiveMoves.map { ($0.from.standardizedFileURL.path, $0.id) },
+                                            uniquingKeysWith: { $1 })
+                let folders = Archiver.moves(after: moves, libraryRoot: root).map { folder in
+                    var folder = folder
+                    folder.id = earlierIDs[folder.from.standardizedFileURL.path] ?? folder.id
+                    return folder
+                }
+                let standing = try Set(Journal.status(url: journalURL).completedMoves.map(\.id))
+                archived = earlierArchiveMoves.count { standing.contains($0.id) }
+                let before = archived
+                try executor.apply(folders) { archived = before + $0 }
             }
 
             let summary = try Executor.runSummary(journalURL: journalURL)

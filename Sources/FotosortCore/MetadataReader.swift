@@ -40,7 +40,7 @@ public enum MetadataReader {
                     exif?[kCGImagePropertyExifDateTimeDigitized],
                     tiff?[kCGImagePropertyTIFFDateTime]]
             .lazy
-            .compactMap { ($0 as? String).flatMap(exifFormatter.date(from:)) }
+            .compactMap { ($0 as? String).flatMap { exifDate($0) } }
             .first(where: isPlausible)
 
         return RawMetadata(date: date,
@@ -109,12 +109,24 @@ public enum MetadataReader {
     }
 
     /// EXIF dates carry no timezone. They are wall-clock times, so they are
-    /// parsed in the current timezone and their year/month components used
-    /// as recorded — a photo taken at 23:00 on 30 September stays in september.
+    /// read as such and placed in the current timezone, keeping year and
+    /// month as recorded: a photo taken at 23:00 on 30 September stays in
+    /// september. Parsed as GMT first because a camera not set for summer
+    /// time can record an hour this timezone skipped (02:30 on the night the
+    /// clocks change), which a local formatter rejects outright.
+    static func exifDate(_ text: String, timeZone: TimeZone = .current) -> Date? {
+        guard let wallClock = exifFormatter.date(from: text) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: wallClock)
+        calendar.timeZone = timeZone
+        return calendar.date(from: parts)
+    }
+
     private static let exifFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        f.timeZone = .current
+        f.timeZone = .gmt
         f.locale = Locale(identifier: "en_US_POSIX")
         return f
     }()

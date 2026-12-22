@@ -182,15 +182,14 @@ private let iphoneMeta = RawMetadata(date: iso("2025-09-14T10:00:00Z"), dateSour
     #expect(bCompanionMove.resolution == .suffixed)
 }
 
-// MARK: - Regression: companions must follow a duplicate-resolved primary
+// MARK: - Companions of a duplicate-resolved primary
 
 /// Group A is a bare `IMG_1.HEIC` that wins the slot. Group B is a
-/// byte-identical `IMG_1.HEIC` (becomes `.duplicate`) plus a companion
-/// `IMG_1.MOV` whose name has NO independent collision with anything in the
-/// live library — the bug this guards against routed such a companion
-/// straight into the live library with `resolution: .none` instead of
-/// following its primary into `_duplicates/`.
-@Test func companionFollowsADuplicatePrimaryIntoDuplicatesEvenWithoutItsOwnCollision() throws {
+/// byte-identical `IMG_1.HEIC` (becomes `.duplicate`) plus an `IMG_1.MOV`
+/// that exists nowhere else. The user is told `_duplicates/` is theirs to
+/// delete, so the only copy of the video must not go there: it joins the
+/// HEIC that was kept, and the Live Photo is whole again.
+@Test func uniqueCompanionOfADuplicatePrimaryStaysInTheLibrary() throws {
     let planner = Planner(classifier: utcClassifier(), libraryRoot: root) { _ in "same" }
     let a = FileGroup(primary: sf("/lib/a/IMG_1.HEIC", .still), companions: [])
     let b = FileGroup(primary: sf("/lib/b/IMG_1.HEIC", .still),
@@ -203,12 +202,9 @@ private let iphoneMeta = RawMetadata(date: iso("2025-09-14T10:00:00Z"), dateSour
 
     #expect(bPrimaryMove.resolution == .duplicate)
     #expect(bPrimaryMove.to.path == "/lib/_duplicates/b/IMG_1.HEIC")
-    // The companion has no independent collision in the live library, yet it
-    // must still be diverted alongside its primary, not planned into the
-    // live library.
-    #expect(bCompanionMove.resolution == .duplicate)
+    #expect(bCompanionMove.resolution == .none)
     #expect(bCompanionMove.dateSource == .paired)
-    #expect(bCompanionMove.to.path == "/lib/_duplicates/b/IMG_1.MOV")
+    #expect(bCompanionMove.to.path == "/lib/2025/september/iphone/IMG_1.MOV")
 }
 
 // MARK: - Review fix: hashing is memoized per plan() call
